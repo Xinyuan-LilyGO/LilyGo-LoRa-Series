@@ -1044,11 +1044,22 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
 {
     static float roll, pitch, heading, strength;
     static uint32_t interval = 0;
+    static uint32_t imu_log_interval = 0;
+    static uint32_t imu_read_count = 0;
+    static uint32_t imu_read_ok_count = 0;
+    static uint32_t mag_read_count = 0;
+    static uint32_t mag_read_ok_count = 0;
+    static uint32_t gyro_invalid_since = 0;
+    static bool gyro_fail = false;
 
     MagnetometerData data;
+    bool mag_read_ok = false;
     if (millis() - interval > 100) {
         if (magnetometer) {
+            mag_read_count++;
             if (magnetometer->readData(data)) {
+                mag_read_ok = true;
+                mag_read_ok_count++;
                 strength = MagnetometerUtils::calculateMagneticStrength(data);
                 strength = MagnetometerUtils::gaussToMicroTesla(strength);
             }
@@ -1066,21 +1077,80 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
     display->drawString(x + 0, y + 48, "HEADING:");
 
     // Read raw data from IMU
-    if (digitalRead(IMU_INT) == HIGH) {
-        IMUdata acc, gyr;
-        qmi.getAccelerometer(acc.x, acc.y, acc.z);
-        qmi.getGyroscope(gyr.x, gyr.y, gyr.z);
+    int imu_int_level = digitalRead(IMU_INT);
+    uint8_t imu_irq_status = qmi.getIrqStatus();
+    bool imu_read_ok = false;
+    bool imu_sample_valid = false;
+    bool gyro_invalid_sentinel = false;
+    IMUdata acc = {0, 0, 0}, gyr = {0, 0, 0};
+    if (imu_int_level == HIGH) {
+        imu_read_count++;
+        bool acc_ok = qmi.getAccelerometer(acc.x, acc.y, acc.z);
+        bool gyr_ok = qmi.getGyroscope(gyr.x, gyr.y, gyr.z);
+        imu_read_ok = acc_ok && gyr_ok;
+        if (imu_read_ok) {
+            imu_read_ok_count++;
+        }
+        // QMI8658 reports an invalid gyro sample as 0x8000 on all three
+        // axes. Do not feed that sentinel value to Madgwick, otherwise the
+        // displayed angles jump even when the board is motionless.
+        gyro_invalid_sentinel = imu_read_ok
+                                && gyr.x <= -255.9f
+                                && gyr.y <= -255.9f
+                                && gyr.z <= -255.9f;
+        imu_sample_valid = imu_read_ok && !gyro_invalid_sentinel;
+        if (gyro_invalid_sentinel) {
+            if (gyro_invalid_since == 0) {
+                gyro_invalid_since = millis();
+            }
+            if (millis() - gyro_invalid_since >= 500) {
+                gyro_fail = true;
+            }
+        } else if (imu_sample_valid) {
+            gyro_invalid_since = 0;
+            gyro_fail = false;
+        }
         // Update the filter, which computes orientation
-        filter.updateIMU(gyr.x, gyr.y, gyr.z, acc.x, acc.y, acc.z);
-        roll = filter.getRoll();
-        pitch = filter.getPitch();
-        heading = filter.getYaw();
+        if (imu_sample_valid) {
+            filter.updateIMU(gyr.x, gyr.y, gyr.z, acc.x, acc.y, acc.z);
+            roll = filter.getRoll();
+            pitch = filter.getPitch();
+            heading = filter.getYaw();
+        }
     }
+
+    // Keep diagnostics limited to 10 lines per second. This is intentionally
+    // emitted only while the IMU page is selected so normal factory operation
+    // keeps the original serial output volume.
+    // if (millis() - imu_log_interval >= 100) {
+    //     imu_log_interval = millis();
+    //     if (magnetometer && mag_read_ok) {
+    //         Serial.printf("[IMUDBG] ms=%lu INT=%d IRQ=0x%02X ACC=(%.5f,%.5f,%.5f) GYR=(%.5f,%.5f,%.5f) VALID=%d ROLL=%.3f PITCH=%.3f YAW=%.3f MAGraw=(%d,%d,%d) MAG=(%.5f,%.5f,%.5f) STR=%.3f IMUok=%lu/%lu MAGok=%lu/%lu\n",
+    //                       (unsigned long)millis(), imu_int_level, imu_irq_status,
+    //                       acc.x, acc.y, acc.z, gyr.x, gyr.y, gyr.z,
+    //                       imu_sample_valid, roll, pitch, heading, data.raw.x, data.raw.y, data.raw.z,
+    //                       data.magnetic_field.x, data.magnetic_field.y, data.magnetic_field.z,
+    //                       strength, (unsigned long)imu_read_ok_count, (unsigned long)imu_read_count,
+    //                       (unsigned long)mag_read_ok_count, (unsigned long)mag_read_count);
+    //     } else {
+    //         Serial.printf("[IMUDBG] ms=%lu INT=%d IRQ=0x%02X ACC=(%.5f,%.5f,%.5f) GYR=(%.5f,%.5f,%.5f) VALID=%d ROLL=%.3f PITCH=%.3f YAW=%.3f MAG=NO_DATA IMUok=%lu/%lu MAGok=%lu/%lu\n",
+    //                       (unsigned long)millis(), imu_int_level, imu_irq_status,
+    //                       acc.x, acc.y, acc.z, gyr.x, gyr.y, gyr.z,
+    //                       imu_sample_valid, roll, pitch, heading, (unsigned long)imu_read_ok_count,
+    //                       (unsigned long)imu_read_count, (unsigned long)mag_read_ok_count,
+    //                       (unsigned long)mag_read_count);
+    //     }
+    // }
 
     display->setTextAlignment(TEXT_ALIGN_RIGHT);
     display->drawString(display->width() + x, y + 16, String(strength) + "uT");
-    display->drawString(display->width() + x, y + 32, String(roll) + "°");
-    display->drawString(display->width() + x, y + 48, String(heading) + "°");
+    if (gyro_fail) {
+        display->drawString(display->width() + x, y + 32, "FAIL");
+        display->drawString(display->width() + x, y + 48, "FAIL");
+    } else {
+        display->drawString(display->width() + x, y + 32, String(roll) + "°");
+        display->drawString(display->width() + x, y + 48, String(heading) + "°");
+    }
 }
 
 static void setupSensor()
@@ -1216,6 +1286,20 @@ static void setupSensor()
 
         // In 6DOF mode (accelerometer and gyroscope are both enabled),
         // the output data rate is derived from the nature frequency of gyroscope
+        qmi.enableGyroscope();
+        qmi.enableAccelerometer();
+
+        // Check whether the on-demand factory calibration can recover the
+        // gyro output. Keep the result in the log for units that report a
+        // constant full-scale value while stationary.
+        bool gyro_calibration_ok = qmi.calibration();
+        Serial.printf("QMI8658 gyro calibration: %s\n", gyro_calibration_ok ? "PASS" : "FAIL");
+
+        // Run the sensor's built-in gyro self-test once at startup. The test
+        // temporarily disables the sensor, so restore the normal configuration
+        // immediately afterwards.
+        bool gyro_self_test_ok = qmi.selfTestGyro();
+        Serial.printf("QMI8658 gyro self-test: %s\n", gyro_self_test_ok ? "PASS" : "FAIL");
         qmi.enableGyroscope();
         qmi.enableAccelerometer();
 
@@ -1953,6 +2037,19 @@ static void handleWomCommands()
     if (!handled) {
         if (key == "show params") {
             printLoRaParams(lora_settings);
+        } else if (key == "imu") {
+#ifdef T_BEAM_S3_SUPREME
+            for (uint8_t i = 0; i < max_frames; ++i) {
+                if (frames[i] == imuInfo) {
+                    currentFrames = i;
+                    ui->transitionToFrame(currentFrames);
+                    Serial.printf("Switched to IMU frame %d\n", currentFrames);
+                    break;
+                }
+            }
+#else
+            Serial.println("IMU frame is not available on this board");
+#endif
         } else if (key == "wifi") {
             scanWiFi();
         } else if (key == "help") {
