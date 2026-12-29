@@ -39,7 +39,6 @@
 #include <SensorQMC6310.hpp>
 #include <SensorQMC6309.hpp>
 #include <SensorPCF8563.hpp>
-#include <MadgwickAHRS.h>       //MadgwickAHRS from https://github.com/arduino-libraries/MadgwickAHRS
 
 MagnetometerBase  *magnetometer = nullptr;
 SensorQMI8658  qmi;
@@ -1037,12 +1036,9 @@ void sensorInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x,
     display->drawString(display->width() + x, y + 48, String(pressure / 1000.0) + " kPa");
 }
 
-Madgwick  filter;
-
-
 void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, int16_t y)
 {
-    static float roll, pitch, heading, strength;
+    static float strength;
     static uint32_t interval = 0;
     static uint32_t imu_log_interval = 0;
     static uint32_t imu_read_count = 0;
@@ -1051,6 +1047,15 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
     static uint32_t mag_read_ok_count = 0;
     static uint32_t gyro_invalid_since = 0;
     static bool gyro_fail = false;
+    static IMUdata filtered_acc = {0, 0, 0};
+    static IMUdata filtered_gyr = {0, 0, 0};
+    static IMUdata screen_acc = {0, 0, 0};
+    static IMUdata screen_gyr = {0, 0, 0};
+    static bool filtered_valid = false;
+    static bool screen_valid = false;
+    static bool screen_accel_ok = false;
+    static bool screen_gyro_ok = false;
+    static uint32_t screen_update_ms = 0;
 
     MagnetometerData data;
     bool mag_read_ok = false;
@@ -1069,12 +1074,7 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
 
     display->setFont(Roboto_Mono_Medium_12);
     display->setTextAlignment(TEXT_ALIGN_CENTER);
-    display->drawString(64 + x, 0 + y, "IMU");
-
-    display->setTextAlignment(TEXT_ALIGN_LEFT);
-    display->drawString(x + 0, y + 16, "STRENGTH:");
-    display->drawString(x + 0, y + 32, "ROLL:");
-    display->drawString(x + 0, y + 48, "HEADING:");
+    display->drawString(64 + x, 0 + y, "IMU+MAG");
 
     // Read raw data from IMU
     int imu_int_level = digitalRead(IMU_INT);
@@ -1082,6 +1082,9 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
     bool imu_read_ok = false;
     bool imu_sample_valid = false;
     bool gyro_invalid_sentinel = false;
+    bool accel_test_ok = false;
+    bool gyro_test_ok = false;
+    float accel_norm = 0.0f;
     IMUdata acc = {0, 0, 0}, gyr = {0, 0, 0};
     if (imu_int_level == HIGH) {
         imu_read_count++;
@@ -1099,6 +1102,38 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
                                 && gyr.y <= -255.9f
                                 && gyr.z <= -255.9f;
         imu_sample_valid = imu_read_ok && !gyro_invalid_sentinel;
+        accel_norm = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+        // Static test criteria. The board may be tilted, so only the
+        // acceleration magnitude is checked. Gyro values should be close to
+        // zero when the board is motionless, while 0x8000 is always invalid.
+        accel_test_ok = imu_read_ok && accel_norm >= 0.75f && accel_norm <= 1.25f;
+        gyro_test_ok = imu_read_ok && !gyro_invalid_sentinel
+                       && fabsf(gyr.x) < 20.0f
+                       && fabsf(gyr.y) < 20.0f
+                       && fabsf(gyr.z) < 20.0f;
+        if (imu_read_ok) {
+            constexpr float filter_alpha = 0.15f;
+            if (!filtered_valid) {
+                filtered_acc = acc;
+                filtered_gyr = gyr;
+                filtered_valid = true;
+            } else {
+                filtered_acc.x += filter_alpha * (acc.x - filtered_acc.x);
+                filtered_acc.y += filter_alpha * (acc.y - filtered_acc.y);
+                filtered_acc.z += filter_alpha * (acc.z - filtered_acc.z);
+                filtered_gyr.x += filter_alpha * (gyr.x - filtered_gyr.x);
+                filtered_gyr.y += filter_alpha * (gyr.y - filtered_gyr.y);
+                filtered_gyr.z += filter_alpha * (gyr.z - filtered_gyr.z);
+            }
+            if (!screen_valid || millis() - screen_update_ms >= 200) {
+                screen_acc = filtered_acc;
+                screen_gyr = filtered_gyr;
+                screen_accel_ok = accel_test_ok;
+                screen_gyro_ok = gyro_test_ok;
+                screen_valid = true;
+                screen_update_ms = millis();
+            }
+        }
         if (gyro_invalid_sentinel) {
             if (gyro_invalid_since == 0) {
                 gyro_invalid_since = millis();
@@ -1110,47 +1145,14 @@ void imuInfo(OLEDDisplay *display, OLEDDisplayUiState *disp_state, int16_t x, in
             gyro_invalid_since = 0;
             gyro_fail = false;
         }
-        // Update the filter, which computes orientation
-        if (imu_sample_valid) {
-            filter.updateIMU(gyr.x, gyr.y, gyr.z, acc.x, acc.y, acc.z);
-            roll = filter.getRoll();
-            pitch = filter.getPitch();
-            heading = filter.getYaw();
-        }
     }
 
-    // Keep diagnostics limited to 10 lines per second. This is intentionally
-    // emitted only while the IMU page is selected so normal factory operation
-    // keeps the original serial output volume.
-    // if (millis() - imu_log_interval >= 100) {
-    //     imu_log_interval = millis();
-    //     if (magnetometer && mag_read_ok) {
-    //         Serial.printf("[IMUDBG] ms=%lu INT=%d IRQ=0x%02X ACC=(%.5f,%.5f,%.5f) GYR=(%.5f,%.5f,%.5f) VALID=%d ROLL=%.3f PITCH=%.3f YAW=%.3f MAGraw=(%d,%d,%d) MAG=(%.5f,%.5f,%.5f) STR=%.3f IMUok=%lu/%lu MAGok=%lu/%lu\n",
-    //                       (unsigned long)millis(), imu_int_level, imu_irq_status,
-    //                       acc.x, acc.y, acc.z, gyr.x, gyr.y, gyr.z,
-    //                       imu_sample_valid, roll, pitch, heading, data.raw.x, data.raw.y, data.raw.z,
-    //                       data.magnetic_field.x, data.magnetic_field.y, data.magnetic_field.z,
-    //                       strength, (unsigned long)imu_read_ok_count, (unsigned long)imu_read_count,
-    //                       (unsigned long)mag_read_ok_count, (unsigned long)mag_read_count);
-    //     } else {
-    //         Serial.printf("[IMUDBG] ms=%lu INT=%d IRQ=0x%02X ACC=(%.5f,%.5f,%.5f) GYR=(%.5f,%.5f,%.5f) VALID=%d ROLL=%.3f PITCH=%.3f YAW=%.3f MAG=NO_DATA IMUok=%lu/%lu MAGok=%lu/%lu\n",
-    //                       (unsigned long)millis(), imu_int_level, imu_irq_status,
-    //                       acc.x, acc.y, acc.z, gyr.x, gyr.y, gyr.z,
-    //                       imu_sample_valid, roll, pitch, heading, (unsigned long)imu_read_ok_count,
-    //                       (unsigned long)imu_read_count, (unsigned long)mag_read_ok_count,
-    //                       (unsigned long)mag_read_count);
-    //     }
-    // }
-
-    display->setTextAlignment(TEXT_ALIGN_RIGHT);
-    display->drawString(display->width() + x, y + 16, String(strength) + "uT");
-    if (gyro_fail) {
-        display->drawString(display->width() + x, y + 32, "FAIL");
-        display->drawString(display->width() + x, y + 48, "FAIL");
-    } else {
-        display->drawString(display->width() + x, y + 32, String(roll) + "°");
-        display->drawString(display->width() + x, y + 48, String(heading) + "°");
-    }
+    display->setTextAlignment(TEXT_ALIGN_LEFT);
+    display->drawString(x, y + 16, "A " + String(screen_acc.x, 2) + "," + String(screen_acc.y, 2) + "," + String(screen_acc.z, 2));
+    display->drawString(x, y + 32, "G " + String(screen_gyr.x, 1) + "," + String(screen_gyr.y, 1) + "," + String(screen_gyr.z, 1));
+    display->drawString(x, y + 48, String("M:") + String(strength, 0) + "uT A:" +
+                        (screen_valid && screen_accel_ok ? "P" : "F") + " G:" +
+                        (gyro_fail || !screen_valid || !screen_gyro_ok ? "F" : "P"));
 }
 
 static void setupSensor()
@@ -1308,8 +1310,6 @@ static void setupSensor()
         qmi.enableDataReadyINT();
     }
 
-    // start  filter
-    filter.begin(25);
 }
 #endif
 
